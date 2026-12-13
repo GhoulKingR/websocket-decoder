@@ -1,4 +1,4 @@
-# Websocket decoder
+# Websocket Encoder/Decoder
 
 Repurposed parts of the [Python websockets](https://github.com/python-websockets/websockets/) library to build a standalone websocket payload decoder tool.
 

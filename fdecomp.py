@@ -3,6 +3,7 @@ import struct
 import enum
 import sys
 import zlib
+import secrets
 
 class Opcode(enum.IntEnum):
     """Opcode values for WebSocket frames."""
@@ -21,14 +22,6 @@ DATA_OPCODES = CONT, TEXT, BINARY
 CTRL_OPCODES = CLOSE, PING, PONG
 
 def _apply_mask(data, mask: bytes | bytearray) -> bytes:
-    """
-    Apply masking to the data of a WebSocket message.
-
-    Args:
-        data: Data to mask.
-        mask: 4-bytes mask.
-
-    """
     if len(mask) != 4:
         raise ValueError("mask must contain 4 bytes")
 
@@ -56,10 +49,6 @@ def _deflate(
     remote_max_window_bits: int,
     remote_no_context_takeover: bool
 ):
-    """
-    Decode an incoming frame.
-
-    """
     global _decoder, _decode_cont_data
 
     # Skip control frames.
@@ -113,13 +102,18 @@ def _deflate(
     except zlib.error as exc:
         raise Exception("ProtocolError: decompression failed") from exc
 
-    # # Allow garbage collection of the decoder if it won't be reused.
+    # Allow garbage collection of the decoder if it won't be reused.
     if fin and remote_no_context_takeover:
         del _decoder
 
     return data
 
-def decrypt(frame_bytes: bytes, max_window_bits: int, mask: bool=True, max_size=1048576):
+def decode(
+    frame_bytes: bytes,
+    max_window_bits: int = 12,
+    mask: bool = True,
+    max_size: int = 1048576
+):
     stream = io.BytesIO(frame_bytes)
 
     data = stream.read(2) # yield from read_exact(2)
@@ -135,27 +129,118 @@ def decrypt(frame_bytes: bytes, max_window_bits: int, mask: bool=True, max_size=
         opcode = Opcode(head1 & 0b00001111)
     except ValueError as exc:
         raise Exception("Invalid Opcode:", exc)
-        # raise ProtocolError("invalid opcode") from exc
 
     if (True if head2 & 0b10000000 else False) != mask:
         raise Exception("Incorrect Masking")
-        # raise ProtocolError("incorrect masking")
 
     length = head2 & 0b01111111
     if length == 126:
-        data = stream.read(2) # yield from read_exact(2)
+        data = stream.read(2)
         (length,) = struct.unpack("!H", data)
     elif length == 127:
-        data = stream.read(8) # yield from read_exact(8)
+        data = stream.read(8)
         (length,) = struct.unpack("!Q", data)
     if max_size is not None and length > max_size:
         raise Exception(f"Payload too big: {length}/{max_size}")
     if mask:
-        mask_bytes = stream.read(4) # yield from read_exact(4)
+        mask_bytes = stream.read(4)
 
     # Read the data.
-    data = stream.read(length) # yield from read_exact(length)
+    data = stream.read(length)
     if mask:
         data = _apply_mask(data, mask_bytes) # type: ignore
 
     return _deflate(opcode, data, fin, rsv1, rsv2, rsv3, max_size, max_window_bits, True)
+
+
+_encoder: zlib._Compress
+_compress_settings = {}
+_decode_cont_data: bool = False
+def _inflate(
+    frame_data: bytes,
+    opcode: Opcode,
+    fin: bool,
+    rsv1: bool,
+    rsv2: bool,
+    rsv3: bool,
+    max_size: int | None,
+    local_max_window_bits: int,
+    local_no_context_takeover: bool
+):
+    global _encoder, _compress_settings
+    # Skip control frames.
+    if opcode in CTRL_OPCODES:
+        return frame_data
+
+    # Since we always encode messages, there's no "encode continuation
+    # data" flag similar to "decode continuation data" at this time.
+    if opcode is not CONT:
+        # Re-initialize per-message decoder.
+        if local_no_context_takeover:
+            _encoder = zlib.compressobj(
+                wbits=-local_max_window_bits,
+                **_compress_settings,
+            )
+
+    # Compress data.
+    data: bytes
+    data = _encoder.compress(frame_data) + _encoder.flush(zlib.Z_SYNC_FLUSH)
+    if fin:
+        # Sync flush generates between 5 or 6 bytes, ending with the bytes
+        # 0x00 0x00 0xff 0xff, which must be removed.
+        assert data[-4:] == _EMPTY_UNCOMPRESSED_BLOCK
+        data = data[:-4]
+
+    # Allow garbage collection of the encoder if it won't be reused.
+    if fin and local_no_context_takeover:
+        del _encoder
+
+    return data
+
+def encode(
+    in_data: bytes,
+    max_window_bits: int = 12,
+    mask: bool = False,
+    opcode: Opcode = Opcode.TEXT,
+    fin: bool = True,
+    rsv1: bool = False,
+    rsv2: bool = False,
+    rsv3: bool = False,
+    max_size: int = 1048576
+) -> bytes:
+    in_data = _inflate(in_data, opcode, fin, rsv1, rsv2, rsv3, max_size, max_window_bits, True)
+    rsv1 = opcode is not CONT
+    output = io.BytesIO()
+
+    # Prepare the header.
+    head1 = (
+        (0b10000000 if fin else 0)
+        | (0b01000000 if rsv1 else 0)
+        | (0b00100000 if rsv2 else 0)
+        | (0b00010000 if rsv3 else 0)
+        | opcode
+    )
+
+    head2 = 0b10000000 if mask else 0
+
+    length = len(in_data)
+    if length < 126:
+        output.write(struct.pack("!BB", head1, head2 | length))
+    elif length < 65536:
+        output.write(struct.pack("!BBH", head1, head2 | 126, length))
+    else:
+        output.write(struct.pack("!BBQ", head1, head2 | 127, length))
+
+    if mask:
+        mask_bytes = secrets.token_bytes(4)
+        output.write(mask_bytes)
+
+    # Prepare the data.
+    data: bytes
+    if mask:
+        data = _apply_mask(in_data, mask_bytes)   # type: ignore
+    else:
+        data = in_data
+    output.write(data)
+
+    return output.getvalue()

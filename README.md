@@ -10,3 +10,5 @@ b'Ping'
 >>> fdecomp.decrypt(b'\xc1\x0br\xcf/\xb1R\x08\xc8\xccK\x07\x00', 12, False)   # server sent
 b'Got: Ping'
 ```
+
+> It doesn't need any dependency to work
